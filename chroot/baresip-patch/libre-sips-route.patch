@@ -1,0 +1,41 @@
+--- a/src/sip/request.c	2026-11-27 13:23:29
++++ b/src/sip/request.c	2026-11-27 13:23:30
+@@ -606,12 +606,17 @@
+ 	struct sip_request *req;
+ 	struct sa dst;
+ 	struct pl pl;
++	bool sips = false;
+ 	int err;
+ 
+ 	if (!sip || !met || !uri || !route || !mb)
+ 		return EINVAL;
+ 
+-	if (pl_strcasecmp(&route->scheme, "sip"))
++	/* PocoSIM: also accept "sips:" routes (sip.linphone.org Record-Route /
++	 * Contact over TLS) -- send them like "sip:" but always over TLS */
++	if (!pl_strcasecmp(&route->scheme, "sips"))
++		sips = true;
++	else if (pl_strcasecmp(&route->scheme, "sip"))
+ 		return ENOSYS;
+ 
+ 	req = mem_zalloc(sizeof(*req), destructor);
+@@ -643,8 +648,18 @@
+ 	req->resph = resph;
+ 	req->arg   = arg;
+ 
+-	if (!msg_param_decode(&route->params, "transport", &pl)) {
++	if (sips) {
+ 
++		req->tp = SIP_TRANSP_TLS;
++		if (!sip_transp_supported(sip, req->tp, AF_UNSPEC)) {
++			err = EPROTONOSUPPORT;
++			goto out;
++		}
++
++		req->tp_selected = true;
++	}
++	else if (!msg_param_decode(&route->params, "transport", &pl)) {
++
+ 		req->tp = sip_transp_decode(&pl);
+ 		if (req->tp  == SIP_TRANSP_NONE) {
+ 			err = EPROTONOSUPPORT;

@@ -1,0 +1,21 @@
+--- a/src/stream.c	2026-11-27 04:23:01
++++ b/src/stream.c	2026-11-27 04:23:01
+@@ -269,6 +269,18 @@
+ #endif
+ 
+ 	metric_add_packet(&s->metric_rx, mbuf_get_left(mb));
++
++	/* PocoSIM: symmetric RTP (latching). Reply to where media actually comes
++	 * from, not to the SDP address: a client behind NAT/VPN (Linphone on
++	 * iPhone with Tailscale) puts an unreachable LAN address into its SDP. */
++	if (!sa_cmp(src, &s->raddr_rtp, SA_ALL)) {
++		info("stream: %s: latching remote RTP %J -> %J\n",
++		     sdp_media_name(s->sdp), &s->raddr_rtp, src);
++		s->raddr_rtp = *src;
++		s->raddr_rtcp = *src;
++		if (!s->rtcp_mux)
++			sa_set_port(&s->raddr_rtcp, sa_port(src) + 1);
++	}
+ 
+ 	if (!s->rtp_estab) {
+ 		info("stream: incoming rtp for '%s' established"

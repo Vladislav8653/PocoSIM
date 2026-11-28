@@ -1,0 +1,25 @@
+#!/system/bin/sh
+# gwchroot [команда ...] — выполнить команду в Debian chroot /data/gw/debian
+# (без аргументов — интерактивный bash). Монтирования идемпотентны.
+#
+# В chroot нужны: /proc, /sys, /dev (ALSA: /dev/snd), /dev/pts; сеть общая с Android
+# (root-процессам доступ в сеть разрешён), DNS — свой resolv.conf.
+
+ROOT=${GW_CHROOT:-/data/gw/debian}
+[ -x "$ROOT/usr/bin/baresip" ] || { echo "gwchroot: нет rootfs в $ROOT"; exit 1; }
+
+mounted() { grep -q " $ROOT/$1 " /proc/mounts; }
+mounted proc    || mount -t proc proc "$ROOT/proc"
+mounted sys     || mount -t sysfs sysfs "$ROOT/sys"
+mounted dev     || mount -o bind /dev "$ROOT/dev"
+mounted dev/pts || mount -o bind /dev/pts "$ROOT/dev/pts"
+mkdir -p "$ROOT/run/gw" "$ROOT/tmp"
+chmod 1777 "$ROOT/tmp"
+[ -s "$ROOT/etc/resolv.conf" ] || printf 'nameserver 1.1.1.1\nnameserver 8.8.8.8\n' > "$ROOT/etc/resolv.conf"
+
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin HOME=/root TERM=${TERM:-xterm}
+unset LD_PRELOAD LD_LIBRARY_PATH ANDROID_ROOT BOOTCLASSPATH
+if [ $# -eq 0 ]; then
+    exec chroot "$ROOT" /bin/bash -l
+fi
+exec chroot "$ROOT" "$@"

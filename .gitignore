@@ -1,0 +1,14 @@
+# артефакты сборки — пересобираются tools/build-all.sh (см. docs/REBUILD.md)
+dist/
+vendor/
+chroot/debian-rootfs.tgz
+chroot/baresip-patch/baresip
+chroot/baresip-patch/libre.so.1
+rescue/gwbot/gwbot
+rescue/gwsshd/gwsshd
+gateway/gatewayd/gatewayd
+tools/sipdump/sipdump
+# секреты живут только на телефоне
+gwbot.conf
+*.secret
+.DS_Store

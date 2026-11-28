@@ -1,0 +1,11 @@
+# libre 2.0.1 (исходный пакет Debian trixie, бинарный libre1) с патчем: маршруты sips: — через TLS.
+# Сборка штатным dpkg-buildpackage, чтобы флаги и ABI совпали с пакетной libre.
+FROM debian:trixie
+RUN sed -i 's/^Types: deb$/Types: deb deb-src/' /etc/apt/sources.list.d/debian.sources && \
+    apt-get update && apt-get install -y --no-install-recommends build-essential dpkg-dev devscripts ca-certificates fakeroot && \
+    apt-get build-dep -y libre1
+WORKDIR /src
+RUN apt-get source libre1
+COPY libre-sips-route.patch /src/
+RUN cd /src/libre-2.0.1 && patch -p1 < ../libre-sips-route.patch && \
+    dpkg-buildpackage -b -uc -us -nc > /tmp/build.log 2>&1 || (tail -30 /tmp/build.log; false)

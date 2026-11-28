@@ -1,0 +1,2 @@
+#!/system/bin/sh
+/data/gw/rescue/gw notify "⏹ релиз $GW_RELEASE остановлен"

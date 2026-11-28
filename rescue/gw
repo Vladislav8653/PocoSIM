@@ -1,0 +1,533 @@
+#!/system/bin/sh
+# gw — утилита управления шлюзом (rescue-слой; вызывается ботом, из SSH и при загрузке).
+#
+#   gw status                       — состояние шлюза, телефонии, сети
+#   gw list                         — релизы (current / previous / pending)
+#   gw install <dir|file.tgz> [вер] — положить релиз в releases/<вер> (не активирует)
+#   gw apply <вер> [сек]            — переключиться на релиз; без confirm за N с
+#                                     (по умолчанию 600) — автооткат
+#   gw confirm                      — подтвердить применённый релиз
+#   gw rollback                     — вернуться на previous
+#   gw safe [on|off|status]         — безопасный режим (только бот и SSH)
+#   gw bot-update <файл>            — обновить gwbot; не вышел на связь за 180 с — откат
+#   gw boot                         — проверки при загрузке (вызывает 10-gateway.sh)
+#   gw svc [start|stop|restart <имя>] — сервисы управления (tailscaled, gwsshd)
+#   gw restart <имя>                — перезапуск сервиса (bot — сам gwbot)
+#   gw ts <аргументы tailscale>     — CLI tailscale (status, ip, up, netcheck, ...)
+#   gw ts-mode tun|userspace        — режим tailscaled
+#   gw ssh-key add-file <файл> | list — ключи для gwsshd
+#   gw net [status | wifi|data on|off]
+#   gw notify <текст> | -           — уведомление в Telegram через outbox бота
+#   gw log [имя] [N]
+#   gw version
+#
+# Только POSIX sh/mksh и системные утилиты Android: не зависит от Termux и chroot.
+
+GW_ROOT=${GW_ROOT:-/data/gw}
+export PATH=/system/bin:/system/xbin:/vendor/bin:$GW_ROOT/rescue:$PATH
+GW_VERSION=0.3.0
+STATE=$GW_ROOT/state
+LOGD=$GW_ROOT/log
+RUND=$GW_ROOT/run
+REL=$GW_ROOT/releases
+OUTBOX=$GW_ROOT/spool/outbox
+PENDING=$STATE/pending
+SELF=$0
+
+CONFIRM_TIMEOUT=${GW_CONFIRM_TIMEOUT:-600}
+MAX_BOOTS=${GW_MAX_BOOTS:-3}       # больше N загрузок без стабильных 10 минут — safe mode
+STABLE_AFTER=${GW_STABLE_AFTER:-600}
+
+mkdir -p "$STATE" "$LOGD" "$RUND" "$REL" "$OUTBOX" 2>/dev/null
+
+sec() { echo; echo "== $* =="; }
+t() { timeout "$@" 2>/dev/null; }
+die() { echo "ошибка: $*"; exit 1; }
+now() { date +%s; }
+boot_id() { cat /proc/sys/kernel/random/boot_id 2>/dev/null; }
+uptime_s() { cut -d. -f1 /proc/uptime; }
+glog() { echo "$(date '+%F %T') $*" >> "$LOGD/gw.log"; }
+
+# Сериализация изменяющих команд (бот и SSH могут прийти одновременно).
+# Блокировка через mkdir (атомарно): flock из toybox не умеет -w, а mksh ставит
+# FD_CLOEXEC на дескрипторы > 2, открытые через exec, — flock их не видит.
+# Зависшая блокировка (процесс-владелец умер) снимается автоматически.
+lock() {
+    L=$RUND/gw.lock.d
+    i=0
+    until mkdir "$L" 2>/dev/null; do
+        p=$(cat "$L/pid" 2>/dev/null)
+        if [ -n "$p" ] && ! kill -0 "$p" 2>/dev/null; then rm -rf "$L"; continue; fi
+        i=$((i + 1)); [ $i -ge 30 ] && die "занято: другая операция gw (pid ${p:-?})"
+        sleep 1
+    done
+    echo $$ > "$L/pid"
+    trap 'rm -rf "$L"' EXIT
+    trap 'exit 1' INT TERM HUP
+}
+
+# Фоновая задача, не держащая lock и stdout вызывающего (бот ждёт закрытия pipe).
+# Вывод — через pipe: команды Android (svc, settings, cmd) не могут писать в файлы /data/gw (SELinux).
+spawn() {
+    if command -v setsid >/dev/null 2>&1; then
+        setsid sh "$SELF" "$@" </dev/null 2>&1 9>&- | cat >> "$LOGD/gw.log" 2>&1 &
+    else
+        sh "$SELF" "$@" </dev/null 2>&1 9>&- | cat >> "$LOGD/gw.log" 2>&1 &
+    fi
+}
+
+net_ok() {
+    ping -c 1 -W 3 1.1.1.1 >/dev/null 2>&1 || ping -c 1 -W 3 8.8.8.8 >/dev/null 2>&1
+}
+
+cmd_notify() {
+    f="$OUTBOX/$(date +%s)000000000-$$.txt"
+    if [ "$1" = "-" ] || [ $# -eq 0 ]; then cat > "$f.tmp"; else printf '%s\n' "$*" > "$f.tmp"; fi
+    chmod 600 "$f.tmp"
+    mv -f "$f.tmp" "$f"
+}
+
+# ---------- релизы ----------
+
+valid_ver() { case "$1" in ""|.*|*[!A-Za-z0-9._-]*) return 1 ;; esac; return 0; }
+link_ver() { l=$(readlink "$GW_ROOT/$1" 2>/dev/null) && basename "$l"; }
+pget() { sed -n "s/^$1=//p" "$PENDING" 2>/dev/null; }
+
+is_safe() {
+    [ -f "$STATE/safe_mode" ] && return 0
+    b=$(boot_id)
+    [ -n "$b" ] && [ -f "$STATE/safe_boot" ] && [ "$(cat "$STATE/safe_boot")" = "$b" ] && return 0
+    return 1
+}
+
+release_hook() {    # release_hook <ver> start|stop
+    [ -n "$1" ] || return 0
+    h="$REL/$1/$2"
+    [ -x "$h" ] || return 0
+    glog "release $1: $2"
+    # через pipe (см. spawn); демоны из start обязаны перенаправлять свой вывод сами,
+    # иначе pipe не закроется и хук «зависнет»
+    ( GW_RELEASE=$1 GW_ROOT=$GW_ROOT timeout 60 "$h" </dev/null 2>&1 9>&-
+      r=$?; [ $r -ne 0 ] && echo "$(date '+%F %T') release $1: $2 завершился с ошибкой ($r)" ) \
+        | cat >> "$LOGD/release.log"
+}
+
+release_start() {
+    v=$(link_ver current)
+    [ -n "$v" ] || { echo "нет активного релиза"; return 0; }
+    if is_safe; then echo "безопасный режим: релиз $v не запускается"; return 0; fi
+    release_hook "$v" start
+    echo "релиз $v запущен"
+}
+
+set_link() {        # set_link current|previous <ver|"">
+    if [ -n "$2" ]; then ln -sfn "releases/$2" "$GW_ROOT/$1"; else rm -f "$GW_ROOT/$1"; fi
+}
+
+cmd_list() {
+    cur=$(link_ver current); prev=$(link_ver previous); pend=$(pget ver)
+    found=0
+    for d in "$REL"/*; do
+        [ -d "$d" ] || continue
+        found=1; v=$(basename "$d"); m=""
+        [ "$v" = "$cur" ] && m="$m current"
+        [ "$v" = "$prev" ] && m="$m previous"
+        [ "$v" = "$pend" ] && m="$m PENDING"
+        printf '%-24s %s %s\n' "$v" "$(date -r "$d" '+%m-%d %H:%M' 2>/dev/null)" "$m"
+    done
+    [ $found = 1 ] || echo "релизов нет"
+    is_safe && echo "!!! БЕЗОПАСНЫЙ РЕЖИМ"
+    return 0
+}
+
+cmd_install() {
+    src=$1; ver=$2
+    [ -n "$src" ] || die "использование: gw install <dir|file.tgz> [версия]"
+    [ -e "$src" ] || die "нет $src"
+    if [ -z "$ver" ]; then
+        ver=$(basename "$src"); ver=${ver%.tgz}; ver=${ver%.tar.gz}
+    fi
+    valid_ver "$ver" || die "недопустимое имя версии: $ver"
+    lock
+    [ -e "$REL/$ver" ] && die "релиз $ver уже есть (удалите: rm -r $REL/$ver)"
+    tmp="$REL/.tmp-$ver"
+    rm -rf "$tmp"; mkdir -p "$tmp"
+    if [ -d "$src" ]; then
+        cp -r "$src"/. "$tmp"/ || die "копирование не удалось"
+    else
+        tar xzf "$src" -C "$tmp" || { rm -rf "$tmp"; die "распаковка не удалась"; }
+    fi
+    for h in start stop; do [ -f "$tmp/$h" ] && chmod 755 "$tmp/$h"; done
+    mv "$tmp" "$REL/$ver"
+    glog "install $ver из $src"
+    echo "релиз $ver установлен в $REL/$ver (не активирован). Дальше: gw apply $ver"
+}
+
+cmd_apply() {
+    ver=$1; tmo=${2:-$CONFIRM_TIMEOUT}
+    valid_ver "$ver" || die "использование: gw apply <версия> [секунд]"
+    [ -d "$REL/$ver" ] || die "нет релиза $ver (gw list)"
+    case "$tmo" in *[!0-9]*|"") die "таймаут — число секунд" ;; esac
+    lock
+    [ -f "$PENDING" ] && die "уже ждёт подтверждения: $(pget ver). Сначала gw confirm или gw rollback"
+    cur=$(link_ver current)
+    [ "$cur" = "$ver" ] && die "$ver уже активен"
+    release_hook "$cur" stop
+    set_link previous "$cur"
+    set_link current "$ver"
+    dl=$(( $(now) + tmo ))
+    printf 'ver=%s\nprev=%s\ndeadline=%s\nboot=%s\n' "$ver" "$cur" "$dl" "$(boot_id)" > "$PENDING"
+    glog "apply $ver (было: ${cur:-нет}), подтвердить за $tmo с"
+    spawn _watch "$ver" "$dl"     # сторож — до старта: зависший start не отменит автооткат
+    release_start
+    echo "применён $ver (previous: ${cur:-нет}). Подтвердите за $tmo с: gw confirm (или /confirm), иначе — автооткат."
+}
+
+cmd_confirm() {
+    lock
+    [ -f "$PENDING" ] || { echo "нечего подтверждать"; return 0; }
+    v=$(pget ver)
+    rm -f "$PENDING"
+    glog "confirm $v"
+    echo "релиз $v подтверждён"
+}
+
+do_rollback() {     # do_rollback <причина> [nostart]
+    cur=$(link_ver current); prev=$(link_ver previous)
+    if [ -z "$prev" ] || [ ! -d "$REL/$prev" ]; then
+        [ -f "$PENDING" ] && [ -z "$(pget prev)" ] || { echo "откатываться некуда (нет previous)"; return 1; }
+        prev=""     # первый релиз не подтверждён — откат «в никуда»
+    fi
+    release_hook "$cur" stop
+    set_link current "$prev"
+    set_link previous "$cur"
+    rm -f "$PENDING"
+    glog "rollback ${cur:-нет} -> ${prev:-нет}: $1"
+    [ "$2" = nostart ] || release_start
+    cmd_notify "↩️ Откат: ${cur:-нет} → ${prev:-нет}. Причина: $1"
+    echo "откат: ${cur:-нет} -> ${prev:-нет}"
+}
+
+cmd_rollback() {
+    lock
+    do_rollback "${1:-по команде}"
+}
+
+# Фоновый сторож: ждёт дедлайн, если релиз всё ещё не подтверждён — откатывает.
+cmd__watch() {
+    ver=$1; dl=$2
+    while [ "$(now)" -lt "$dl" ]; do
+        sleep 5
+        [ -f "$PENDING" ] && [ "$(pget ver)" = "$ver" ] || exit 0
+    done
+    lock
+    [ -f "$PENDING" ] && [ "$(pget ver)" = "$ver" ] || exit 0
+    do_rollback "релиз $ver не подтверждён вовремя"
+}
+
+cmd_safe() {
+    case "$1" in
+        on)
+            lock; touch "$STATE/safe_mode"
+            release_hook "$(link_ver current)" stop
+            glog "safe on"; echo "безопасный режим ВКЛ: релиз остановлен, работают бот и SSH" ;;
+        off)
+            lock; rm -f "$STATE/safe_mode" "$STATE/safe_boot"; echo 0 > "$STATE/bootcount"
+            glog "safe off"; echo "безопасный режим ВЫКЛ"; release_start ;;
+        ""|status)
+            if is_safe; then echo "безопасный режим: ВКЛ"; else echo "безопасный режим: выкл"; fi
+            echo "bootcount: $(cat "$STATE/bootcount" 2>/dev/null || echo 0) (порог $MAX_BOOTS)" ;;
+        *) die "использование: gw safe [on|off|status]" ;;
+    esac
+}
+
+# Вызывается один раз на загрузку из /data/adb/service.d/10-gateway.sh.
+cmd_boot() {
+    lock
+    bid=$(boot_id)
+    bc=$(( $(cat "$STATE/bootcount" 2>/dev/null || echo 0) + 1 ))
+    echo "$bc" > "$STATE/bootcount"
+    msg="🔄 Загрузка #$bc подряд (сбросится после ${STABLE_AFTER} с стабильной работы)."
+    glog "boot #$bc, boot_id $bid"
+
+    if [ -f "$STATE/safe_once" ]; then
+        rm -f "$STATE/safe_once"
+        echo "$bid" > "$STATE/safe_boot"
+        msg="$msg
+🛡 Безопасный режим на эту загрузку (/reboot safe)."
+    fi
+    if [ "$bc" -gt "$MAX_BOOTS" ] && [ ! -f "$STATE/safe_mode" ]; then
+        touch "$STATE/safe_mode"
+        msg="$msg
+⚠️ $bc загрузок подряд без стабильной работы — включён БЕЗОПАСНЫЙ РЕЖИМ. Снять: /safe off"
+    fi
+    if [ -f "$PENDING" ]; then
+        pv=$(pget ver)
+        do_rollback "релиз $pv не был подтверждён до перезагрузки" nostart >/dev/null
+        msg="$msg
+↩️ Релиз $pv не был подтверждён — откат."
+    fi
+    spawn _stable "$bid"
+    if is_safe; then
+        msg="$msg
+Релиз не запускается (безопасный режим)."
+    else
+        v=$(link_ver current)
+        release_start >/dev/null
+        msg="$msg
+Релиз: ${v:-нет}."
+    fi
+    cmd_notify "$msg"
+    echo "$msg"
+}
+
+cmd__stable() {
+    while [ "$(uptime_s)" -lt "$STABLE_AFTER" ]; do sleep 30; done
+    [ "$(boot_id)" = "$1" ] && echo 0 > "$STATE/bootcount" && glog "загрузка стабильна, bootcount=0"
+}
+
+# ---------- обновление самого бота ----------
+
+cmd_bot_update() {
+    f=$1
+    [ -f "$f" ] || die "использование: gw bot-update <файл>"
+    B=$GW_ROOT/rescue/bin/gwbot
+    chmod 755 "$f"
+    v=$("$f" -version 2>&1) || die "файл не запускается: $v"
+    lock
+    cp -p "$B" "$B.prev"
+    cp "$f" "$B.new" && chmod 755 "$B.new" && mv -f "$B.new" "$B"
+    glog "bot-update -> $v"
+    spawn _bot_watch "$(now)"
+    echo "gwbot $v установлен; перезапуск через 3 с. Если за 180 с не выйдет на связь — вернётся предыдущий."
+}
+
+cmd__bot_watch() {
+    t0=$1
+    sleep 3
+    pid=$(pidof gwbot); [ -n "$pid" ] && kill $pid
+    sleep 180
+    m=$(stat -c %Y "$STATE/gwbot.alive" 2>/dev/null || echo 0)
+    if [ "$m" -le "$t0" ]; then
+        B=$GW_ROOT/rescue/bin/gwbot
+        glog "новый gwbot не вышел на связь — откат"
+        cp -p "$B" "$B.bad"; cp -p "$B.prev" "$B.new" && mv -f "$B.new" "$B"
+        pid=$(pidof gwbot); [ -n "$pid" ] && kill $pid
+        sleep 5
+        cmd_notify "↩️ Новый gwbot не вышел на связь за 180 с — возвращена предыдущая версия."
+    else
+        glog "новый gwbot на связи"
+    fi
+}
+
+# ---------- статус, сеть, логи ----------
+
+net_status() {
+    echo "маршрут: $(ip route get 1.1.1.1 2>&1 | head -1)"
+    ip -4 -o addr show 2>/dev/null | awk '$2 != "lo" {print "  " $2 " " $4}'
+    echo "wifi: $(t 5 dumpsys wifi | grep -m1 -E '^Wi-Fi is')"
+    t 5 dumpsys wifi | grep -m1 'mWifiInfo' \
+        | sed -n 's/.*SSID: \([^,]*\),.*RSSI: \(-\{0,1\}[0-9]*\).*/  SSID \1, RSSI \2/p'
+    echo "mobile data: $(settings list global 2>/dev/null | grep -E '^mobile_data[0-9]*=' | tr '\n' ' ')"
+    echo "airplane: $(settings get global airplane_mode_on 2>/dev/null)"
+    if net_ok; then echo "интернет: есть"; else echo "интернет: НЕТ"; fi
+}
+
+cmd_status() {
+    echo "gw rescue $GW_VERSION"
+    echo "release: $(link_ver current || echo нет)  previous: $(link_ver previous || echo -)"
+    if [ -f "$PENDING" ]; then
+        left=$(( $(pget deadline) - $(now) ))
+        echo "PENDING: $(pget ver), до автоотката ${left} с — /confirm"
+    fi
+    echo "bootcount: $(cat "$STATE/bootcount" 2>/dev/null || echo 0)"
+    is_safe && echo "!!! БЕЗОПАСНЫЙ РЕЖИМ (/safe off)"
+    if [ -f "$STATE/gwbot.alive" ]; then
+        echo "gwbot: последний опрос $(( $(now) - $(stat -c %Y "$STATE/gwbot.alive") )) с назад"
+    fi
+
+    sec "сервисы"
+    printf '  %-11s %s\n' gwbot "$(pidof gwbot 2>/dev/null || echo НЕТ)"
+    cmd_svc status
+    if [ -S "$RUND/tailscaled.sock" ]; then
+        echo "  tailscale: $(t 5 "$GW_ROOT/rescue/bin/tailscale" --socket="$RUND/tailscaled.sock" ip -4 2>&1 | head -1)"
+    fi
+
+    sec "телефония"
+    echo "оператор: $(getprop gsm.operator.alpha), сеть: $(getprop gsm.network.type), SIM: $(getprop gsm.sim.state)"
+    t 8 dumpsys telephony.registry \
+        | grep -E '^[[:space:]]*(Phone Id=|mCallState=|mPreciseCallState=)' \
+        | sed 's/^[[:space:]]*/  /' | cut -c1-160
+
+    sec "сеть"
+    net_status
+
+    sec "ресурсы"
+    df -h /data 2>/dev/null | tail -1
+    echo "память: $(grep -E '^MemAvailable' /proc/meminfo)"
+}
+
+cmd_net() {
+    case "$1:$2" in
+        :|status:) net_status ;;
+        wifi:on)   svc wifi enable && echo "Wi-Fi включён" ;;
+        data:on)   svc data enable && echo "мобильные данные включены" ;;
+        wifi:off)  svc wifi disable && echo "Wi-Fi выключен"; arm_net_revert ;;
+        data:off)  svc data disable && echo "мобильные данные выключены"; arm_net_revert ;;
+        _revert:*) net_revert_job "$2" ;;
+        *) echo "использование: gw net [status | wifi on|off | data on|off]"; return 1 ;;
+    esac
+}
+
+# Выключили интерфейс и пропал интернет — через N секунд включаем всё обратно сами.
+arm_net_revert() {
+    delay=${GW_NET_REVERT:-120}
+    echo "Если через ${delay} с не будет интернета — Wi-Fi и данные включатся обратно."
+    spawn net _revert "$delay"
+}
+
+net_revert_job() {
+    trap '' HUP
+    sleep "$1"
+    if net_ok; then
+        echo "$(date '+%F %T') net revert: интернет есть, ничего не делаю"
+    else
+        echo "$(date '+%F %T') net revert: интернета нет — включаю Wi-Fi и данные"
+        svc wifi enable; svc data enable
+        sleep 30
+        cmd_notify "⚠️ Автооткат сети: после переключения не было интернета, Wi-Fi и мобильные данные включены обратно."
+    fi
+}
+
+cmd_log() {
+    if [ -z "$1" ]; then ls -l "$LOGD"; return; fi
+    case "$1" in */*|.*) echo "недопустимое имя"; return 1 ;; esac
+    f="$LOGD/$1"; [ -f "$f" ] || f="$f.log"
+    tail -n "${2:-40}" "$f"
+}
+
+cmd_restart() {
+    case "$1" in
+        bot|gwbot)
+            pid=$(pidof gwbot)
+            [ -n "$pid" ] && kill $pid && echo "gwbot ($pid) остановлен, run-gwbot.sh перезапустит его" ;;
+        "") echo "использование: gw restart <сервис>"; return 1 ;;
+        *)  cmd_svc restart "$1" ;;
+    esac
+}
+
+# ---------- сервисы управления (run-svc.sh) ----------
+
+# сервисы rescue-слоя + сервисы текущего релиза (шлюз)
+svc_names() {
+    for d in "$GW_ROOT"/rescue/services/*.sh "$GW_ROOT"/current/services/*.sh; do
+        [ -f "$d" ] && basename "$d" .sh
+    done
+}
+
+svc_def() {
+    if [ -f "$GW_ROOT/rescue/services/$1.sh" ]; then echo "$GW_ROOT/rescue/services/$1.sh"
+    elif [ -f "$GW_ROOT/current/services/$1.sh" ]; then echo "$(cd "$GW_ROOT/current/services" && pwd -P)/$1.sh"
+    fi
+}
+
+svc_running() { p=$(cat "$RUND/$1.$2" 2>/dev/null) && [ -n "$p" ] && [ -d "/proc/$p" ]; }
+
+svc_launch() {
+    svc_running "$1" svc && return 0
+    nohup /system/bin/sh "$GW_ROOT/rescue/run-svc.sh" "$(svc_def "$1")" </dev/null >/dev/null 2>&1 9>&- &
+}
+
+cmd_svc() {
+    act=$1; n=$2
+    if [ -z "$act" ] || [ "$act" = status ]; then
+        for n in $(svc_names); do
+            st="остановлен"
+            [ -f "$STATE/disable_$n" ] && st="ВЫКЛЮЧЕН (gw svc start $n)"
+            svc_running "$n" pid && st="работает, pid $(cat "$RUND/$n.pid")"
+            svc_running "$n" svc || st="$st, надзор НЕ запущен"
+            printf '  %-11s %s\n' "$n" "$st"
+        done
+        return 0
+    fi
+    [ -n "$(svc_def "$n")" ] || die "нет сервиса '$n' (есть: $(svc_names | tr '\n' ' '))"
+    case "$act" in
+        start)
+            rm -f "$STATE/disable_$n"; svc_launch "$n"; echo "$n: запуск" ;;
+        stop)
+            touch "$STATE/disable_$n"
+            svc_running "$n" pid && kill "$(cat "$RUND/$n.pid")"
+            echo "$n: остановлен (не поднимется, пока не gw svc start $n)" ;;
+        restart)
+            rm -f "$STATE/disable_$n"
+            if svc_running "$n" pid; then
+                kill "$(cat "$RUND/$n.pid")"; echo "$n: перезапуск"
+            else
+                # демон не работает, а надзор, возможно, спит в паузе до 5 мин — будим заново
+                svc_running "$n" svc && kill "$(cat "$RUND/$n.svc")"
+                rm -f "$RUND/$n.svc"; svc_launch "$n"; echo "$n: запуск"
+            fi ;;
+        *) die "использование: gw svc [status | start|stop|restart <имя>]" ;;
+    esac
+}
+
+# ---------- tailscale ----------
+
+cmd_ts() {
+    exec "$GW_ROOT/rescue/bin/tailscale" --socket="$RUND/tailscaled.sock" "$@"
+}
+
+cmd_ts_mode() {
+    case "$1" in
+        tun)       echo 'TS_TUN=tailscale0' > "$GW_ROOT/rescue/tailscale.env" ;;
+        userspace) echo 'TS_TUN=userspace-networking' > "$GW_ROOT/rescue/tailscale.env" ;;
+        *) echo "режим: $(cat "$GW_ROOT/rescue/tailscale.env" 2>/dev/null || echo 'TS_TUN=tailscale0 (по умолчанию)')"
+           echo "использование: gw ts-mode tun|userspace"; return 0 ;;
+    esac
+    echo "режим tailscaled: $1"; cmd_svc restart tailscaled
+}
+
+# ---------- ssh-ключи ----------
+
+cmd_ssh_key() {
+    A=$GW_ROOT/rescue/ssh/authorized_keys
+    mkdir -p "$GW_ROOT/rescue/ssh"; chmod 700 "$GW_ROOT/rescue/ssh"
+    case "$1" in
+        add-file)
+            [ -f "$2" ] || die "нет файла $2"
+            k=$(grep -m1 -E '^(ssh-ed25519|ssh-rsa|ecdsa-sha2-[a-z0-9-]+) [A-Za-z0-9+/=]+' "$2") || die "в $2 нет публичного ключа SSH"
+            touch "$A"
+            if grep -qF "$(echo "$k" | awk '{print $2}')" "$A"; then echo "ключ уже есть"; return 0; fi
+            echo "$k" >> "$A"; chmod 600 "$A"
+            glog "ssh-key add: $(echo "$k" | awk '{print $1, $3}')"
+            echo "ключ добавлен: $(echo "$k" | awk '{print $1, $3}')" ;;
+        ""|list)
+            [ -f "$A" ] && awk '{print NR": "$1" …"substr($2, length($2)-11)" "$3}' "$A" || echo "ключей нет" ;;
+        *) die "использование: gw ssh-key add-file <файл.pub> | list" ;;
+    esac
+}
+
+case "$1" in
+    status)     cmd_status ;;
+    list)       cmd_list ;;
+    install)    shift; cmd_install "$@" ;;
+    apply)      shift; cmd_apply "$@" ;;
+    confirm)    cmd_confirm ;;
+    rollback)   shift; cmd_rollback "$@" ;;
+    safe)       shift; cmd_safe "$@" ;;
+    boot)       cmd_boot ;;
+    bot-update) shift; cmd_bot_update "$@" ;;
+    net)        shift; cmd_net "$@" ;;
+    notify)     shift; cmd_notify "$@" ;;
+    log)        shift; cmd_log "$@" ;;
+    restart)    shift; cmd_restart "$@" ;;
+    svc)        shift; cmd_svc "$@" ;;
+    ts)         shift; cmd_ts "$@" ;;
+    ts-mode)    shift; cmd_ts_mode "$@" ;;
+    ssh-key)    shift; cmd_ssh_key "$@" ;;
+    version)    echo "$GW_VERSION" ;;
+    _watch)     shift; cmd__watch "$@" ;;
+    _stable)    shift; cmd__stable "$@" ;;
+    _bot_watch) shift; cmd__bot_watch "$@" ;;
+    *) sed -n '2,24p' "$0" | sed 's/^# \{0,1\}//'; exit 1 ;;
+esac

@@ -1,0 +1,51 @@
+# baresip в chroot: SIP только на адресе Tailscale, звук — ALSA карты Poco.
+# @TSIP@ подставляет services/baresip.sh при запуске.
+poll_method		epoll
+# все интерфейсы: к sip.linphone.org (сценарий 2) — через обычный интернет;
+# снаружи Tailscale порты закрыты файрволом (services/baresip.sh)
+sip_listen		0.0.0.0:5060
+sip_cafile		/etc/ssl/certs/ca-certificates.crt
+# основной интерфейс = Tailscale: иначе baresip не считает 100.x своим адресом и отвечает 404
+# на INVITE sip:<номер>@100.x (аккаунт без регистрации принимает только «свои» хосты)
+net_interface		tailscale0
+call_local_timeout	120
+call_max_calls		4
+
+# PCM 27 (MultiMedia9) -> Incall_Music_2 (в звонок), PCM 0 (MultiMedia1) <- VOC_REC_DL (голос собеседника).
+# plughw берёт на себя частоту и каналы (PCM 27: 48 кГц стерео, PCM 0: 48 кГц моно).
+# По умолчанию — «пустые» устройства ALSA: без активного голосового вызова PCM 27/0 не открываются,
+# и baresip рвал бы SIP сразу после ответа. На plughw:0,27 / plughw:0,0 переключает gatewayd
+# (/auplay, /ausrc), когда GSM-вызов активен и маршруты включены.
+audio_player		alsa,null
+audio_source		alsa,null
+audio_alert		alsa,null
+ausrc_srate		48000
+auplay_srate		48000
+# захват PCM 0 — строго моно, как в исследовании: при 2 каналах голосовая запись
+# Qualcomm раскладывает каналы иначе и собеседника не слышно (кодек opus — 2 канала, baresip сам сведёт)
+ausrc_channels		1
+audio_buffer		20-160
+
+rtp_ports		10000-10050
+rtp_timeout		15
+jitter_buffer_delay	5-10
+
+module_path		/usr/lib/baresip/modules
+module			opus.so
+module			g722.so
+module			g711.so
+module			alsa.so
+module			aufile.so
+module			account.so
+module			ctrl_tcp.so
+module_app		menu.so
+# без строки статистики каждые 100 мс — иначе лог раздувается за звонок
+statmode_default	off
+
+ctrl_tcp_listen		127.0.0.1:4444
+
+opus_bitrate		32000
+# стерео-параметры оставляем по умолчанию (yes): иначе кодек регистрируется как opus/48000/1
+# и не совпадает со стандартным opus/48000/2 в предложении Linphone (звук всё равно моно)
+opus_stereo		yes
+opus_sprop_stereo	yes

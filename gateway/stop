@@ -1,0 +1,12 @@
+#!/system/bin/sh
+# Хук релиза: остановить сервисы (сначала надзор, потом демон) и вернуть микшер в норму.
+REL=/data/gw/releases/$GW_RELEASE
+R=/data/gw/run
+for s in gatewayd baresip; do
+    [ -f "$R/$s.svc" ] && kill "$(cat "$R/$s.svc")" 2>/dev/null
+    [ -f "$R/$s.pid" ] && kill "$(cat "$R/$s.pid")" 2>/dev/null
+    rm -f "$R/$s.svc"
+done
+sleep 1
+[ -x "$REL/bin/gatewayd" ] && "$REL/bin/gatewayd" -reset -c "$REL/gateway.conf"
+exit 0

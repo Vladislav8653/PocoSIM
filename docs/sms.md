@@ -55,4 +55,4 @@ ssh -p 2222 root@poco-gw '/data/gw/current/bin/smsd -last 5'
 ssh -p 2222 root@poco-gw '/data/gw/current/bin/smsd -send +375XXXXXXXXX "текст"'
 ```
 
-Проверено 2026-11-30: SMS ушло, статус «отправлено» (#344).
+Проверено 2026-11-30: отправка с Mac, пересылка входящего в @sms_pocosim_bot, ответ Reply.

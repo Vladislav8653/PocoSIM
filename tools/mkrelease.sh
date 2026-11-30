@@ -1,18 +1,20 @@
 #!/bin/sh
 # mkrelease.sh [версия] — (на Mac) собрать релиз шлюза dist/gw-<версия>.tgz:
-#   start, stop, gateway.conf, services/, etc/baresip/, bin/gatewayd, bin/gwchroot
+#   start, stop, gateway.conf, services/, etc/baresip/, bin/{gatewayd,smsd,gwchroot}
 # Установка: scp на Poco → gw install <файл> → gw apply <версия> → gw confirm
 set -e
 cd "$(dirname "$0")/.."
 VER=${1:-gw-$(date +%Y%m%d-%H%M)}
 export PATH=/opt/homebrew/bin:$PATH
-(cd gateway/gatewayd && CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags "-s -w" -o gatewayd .)
+for m in gatewayd smsd; do
+    (cd gateway/$m && CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags "-s -w" -o $m .)
+done
 T=$(mktemp -d)
 mkdir -p "$T/bin" "$T/services" "$T/etc"
 cp gateway/start gateway/stop gateway/gateway.conf "$T/"
 cp gateway/services/*.sh "$T/services/"
 cp -r gateway/etc/baresip "$T/etc/"
-cp gateway/gatewayd/gatewayd gateway/bin/gwchroot "$T/bin/"
+cp gateway/gatewayd/gatewayd gateway/smsd/smsd gateway/bin/gwchroot "$T/bin/"
 # baresip 1.1.0 с патчем symmetric RTP (chroot/baresip-patch, собирается в Docker)
 [ -f chroot/baresip-patch/baresip ] && cp chroot/baresip-patch/baresip "$T/bin/baresip"
 # libre 2.0.1 с патчем: маршруты sips: (sip.linphone.org) через TLS

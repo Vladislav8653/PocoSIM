@@ -1,7 +1,7 @@
 #!/system/bin/sh
 # Хук релиза: запустить сервисы шлюза под надзором run-svc.sh (вывод — в их логи, не в pipe хука).
 REL=/data/gw/releases/$GW_RELEASE
-for s in baresip gatewayd; do
+for s in baresip gatewayd smsd; do
     nohup /system/bin/sh /data/gw/rescue/run-svc.sh "$REL/services/$s.sh" </dev/null >/dev/null 2>&1 &
 done
 /data/gw/rescue/gw notify "▶️ Шлюз $GW_RELEASE запущен"

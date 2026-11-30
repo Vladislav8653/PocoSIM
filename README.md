@@ -14,6 +14,7 @@
 | 5 | tailscaled (без приложения) + свой SSH-сервер gwsshd — [docs/mgmt.md](docs/mgmt.md) | работает на Poco (2026-11-27): TUN, SSH с Mac по ключу |
 | 6 | Watchdog сети, лимит заряда, уведомления о питании, без автообновлений MIUI — [docs/autonomy.md](docs/autonomy.md) | работает на Poco; автовключение от зарядки — решено не делать |
 | 7 | Шлюз: baresip в chroot + gatewayd — [docs/gateway.md](docs/gateway.md) | оба сценария работают и проверены живыми звонками (gw-1.5, 2026-11-27) |
+| 8 | SMS: входящие — в отдельный Telegram-бот, отправка из бота; слежение за SIM — [docs/sms.md](docs/sms.md) | gw-1.6: отправка проверена (2026-11-30), бот ждёт токен |
 
 ## Структура
 

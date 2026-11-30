@@ -30,6 +30,7 @@ sh tools/build-all.sh
 | `rescue/gwbot/gwbot` — аварийный Telegram-бот | Go |
 | `rescue/gwsshd/gwsshd` — SSH-сервер (ключи, PTY, SFTP) | Go (`x/crypto/ssh`, `creack/pty`, `pkg/sftp`) |
 | `gateway/gatewayd/gatewayd` — логика шлюза | Go |
+| `gateway/smsd/smsd` — SMS ↔ Telegram, слежение за SIM | Go |
 | `tools/sipdump/sipdump` — отладка SIP (не обязателен) | Go |
 | `vendor/tailscale/` — tailscaled + tailscale | `tools/fetch-tailscale.sh`: pkgs.tailscale.com + проверка SHA-256 |
 | `chroot/debian-rootfs.tgz` — Debian trixie + baresip 1.1.0 | `chroot/build.sh` (Docker) |
@@ -106,7 +107,7 @@ GSM-звонка интернет деградирует.
 
 ```sh
 sh tools/deploy.sh chroot            # Debian rootfs -> /data/gw/debian (один раз, ~60 МБ)
-sh tools/deploy.sh release gw-1.6    # релиз: gatewayd, пропатченные baresip/libre, конфиги
+sh tools/deploy.sh release gw-1.6    # релиз: gatewayd, smsd, пропатченные baresip/libre, конфиги
 # проверить звонок, затем:
 ssh -p 2222 root@poco-gw /data/gw/rescue/gw confirm
 ```
@@ -118,6 +119,9 @@ ssh -p 2222 root@poco-gw /data/gw/rescue/gw confirm
 
 Проверка без звонков: тестовый INVITE на чужой номер должен получить `180 Ringing | 486 Rejected`
 (шлюз проверил номер и отказал, по GSM ничего не набирая).
+
+**SMS-бот** (необязательно): отдельный бот от @BotFather, токен — в `/data/gw/secrets/smsbot.conf`,
+затем `gw svc restart smsd`. Подробно — docs/sms.md.
 
 ## 6. iPhone
 
